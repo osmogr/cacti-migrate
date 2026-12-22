@@ -29,10 +29,12 @@ TARBALL=
 TARBALL_SHA256=
 SPINE_MODE=auto
 ASSUME_YES=0
+UPGRADE_PLUGINS=0
 POLLER_WAIT=900     # seconds to wait for a running poller/spine; override with --poller-wait
 
 readonly CACTI_REPO=https://github.com/Cacti/cacti
 readonly SPINE_REPO=https://github.com/Cacti/spine
+readonly PLUGIN_REPO_BASE=https://github.com/Cacti/plugin_
 readonly SPINE_PREFIX=/usr/local/spine
 readonly WEB_USER=www-data
 readonly WEB_GROUP=www-data
@@ -109,6 +111,9 @@ Options:
                       skip  = never build it
   --poller-wait SECS  How long to wait for a running poller/spine to finish
                       before giving up (default: $POLLER_WAIT)
+  --upgrade-plugins   Also upgrade installed plugins (thold, monitor, etc.)
+                      to their latest tagged release from Cacti's own GitHub
+                      org. Unrecognized or custom plugins are left as they are.
   -y, --yes           Do not ask for confirmation
   -h, --help          Show this help
 
@@ -529,7 +534,13 @@ preflight() {
 	remote=$(sql "SELECT COUNT(*) FROM poller WHERE id > 1")
 	[ "$remote" = 0 ] || warn "$remote remote data collector(s) must also be upgraded to $TARGET_VERSION afterwards."
 	plugins=$(sql "SELECT GROUP_CONCAT(CONCAT(directory, ' ', version) SEPARATOR ', ') FROM plugin_config")
-	[ -z "$plugins" ] || [ "$plugins" = NULL ] || warn "Plugins are copied as they are; check each supports $TARGET_VERSION: $plugins"
+	if [ -n "$plugins" ] && [ "$plugins" != NULL ]; then
+		if [ "$UPGRADE_PLUGINS" -eq 1 ]; then
+			warn "Plugins will be upgraded best-effort from github.com/Cacti/plugin_<name>; review the result afterward: $plugins"
+		else
+			warn "Plugins are copied as they are; check each supports $TARGET_VERSION, or re-run with --upgrade-plugins: $plugins"
+		fi
+	fi
 }
 
 # --------------------------------------------------------------------------
@@ -799,6 +810,97 @@ upgrade_database() {
 	[ -z "$left" ] || warn "Old package paths remain in these tables, review them: $left"
 }
 
+# One plugin: fetch its latest tagged release from Cacti/plugin_<dir> and try
+# to finish the upgrade through cli/plugin_manage.php. Nothing here is fatal
+# to the migration: any step that doesn't work either leaves the plugin on
+# its old, already-copied files, or leaves it disabled on the new files
+# pending a manual finish in the UI, and only ever adds a warning.
+upgrade_one_plugin() {
+	local dir=$1 old_ver=$2 repo="${PLUGIN_REPO_BASE}${dir}"
+
+	if ! git ls-remote "$repo" >/dev/null 2>>"$LOG_FILE"; then
+		info "$dir: no $repo repo found; left as installed ($old_ver)."
+		return 0
+	fi
+
+	local tag new_ver
+	tag=$(git ls-remote --tags --refs "$repo" 2>>"$LOG_FILE" |
+		sed -nE 's#.*refs/tags/(v[0-9]+\.[0-9]+(\.[0-9]+)?)$#\1#p' | sort -V | tail -n1)
+	if [ -z "$tag" ]; then
+		warn "$dir: could not find a release tag in $repo; left as installed ($old_ver)."
+		return 0
+	fi
+	new_ver=${tag#v}
+	if [ "$new_ver" = "$old_ver" ]; then
+		info "$dir: already at the latest release ($old_ver)."
+		return 0
+	fi
+
+	local src=$WORK_DIR/plugin-$dir
+	if ! run git -c advice.detachedHead=false clone --depth 1 --branch "$tag" "$repo" "$src"; then
+		warn "$dir: could not fetch $tag from $repo; left as installed ($old_ver)."
+		return 0
+	fi
+	rm -rf "$src/.git"
+
+	local compat
+	compat=$(sed -nE 's/^[[:space:]]*compat[[:space:]]*=[[:space:]]*([0-9.]+).*/\1/p' "$src/INFO" 2>/dev/null | head -n1)
+	if [ -n "$compat" ] && ! ver_ge "$TARGET_VERSION" "$compat"; then
+		warn "$dir $new_ver declares it needs Cacti $compat or newer, but the target is $TARGET_VERSION. Installing anyway; test it."
+	fi
+
+	info "$dir: $old_ver -> $new_ver"
+	local dest=$INSTALL_DIR/plugins/$dir aside=$WORK_DIR/plugin-$dir.old
+	if [ -e "$dest" ] && ! mv "$dest" "$aside"; then
+		warn "$dir: could not move the current plugin aside; left as installed ($old_ver)."
+		return 0
+	fi
+	if ! mv "$src" "$dest" || ! chown -R "$WEB_USER:$WEB_GROUP" "$dest"; then
+		warn "$dir: could not install $new_ver's files; restoring the previous version."
+		rm -rf "$dest"
+		[ ! -e "$aside" ] || mv "$aside" "$dest"
+		return 0
+	fi
+
+	run as_web php cli/plugin_manage.php --plugin="$dir" --disable || true
+	if ! run as_web php cli/plugin_manage.php --plugin="$dir" --upgrade; then
+		warn "$dir: files are now $new_ver, but the --upgrade step isn't supported here. Finish it in Console > Utilities > Plugin Management."
+	fi
+	if ! run as_web php cli/plugin_manage.php --plugin="$dir" --enable; then
+		warn "$dir: files are now $new_ver but could not be re-enabled automatically. Finish it in Console > Utilities > Plugin Management."
+		return 0
+	fi
+	info "$dir: re-enabled at $new_ver"
+
+	local final_ver
+	final_ver=$(sql "SELECT version FROM plugin_config WHERE directory = '$dir'")
+	[ "$final_ver" = "$new_ver" ] ||
+		warn "$dir: files are now $new_ver but Cacti still records '$final_ver'. Finish it in Console > Utilities > Plugin Management."
+}
+
+upgrade_plugins() {
+	[ "$UPGRADE_PLUGINS" -eq 1 ] || return 0
+	step "Upgrading plugins to their latest release"
+
+	if [ ! -r "$INSTALL_DIR/cli/plugin_manage.php" ]; then
+		warn "cli/plugin_manage.php is not part of this release; skipping plugin upgrades. Use Console > Utilities > Plugin Management by hand."
+		return 0
+	fi
+
+	local dir old_ver count=0
+	while IFS=$'\t' read -r dir old_ver; do
+		[ -n "$dir" ] || continue
+		count=$((count + 1))
+		if [[ ! $dir =~ ^[A-Za-z0-9_.-]+$ ]]; then
+			warn "Plugin directory '$dir' has unexpected characters; left as installed ($old_ver)."
+			continue
+		fi
+		upgrade_one_plugin "$dir" "$old_ver" ||
+			warn "$dir: the upgrade step failed unexpectedly; left as installed ($old_ver). See $LOG_FILE."
+	done < <(sql "SELECT directory, version FROM plugin_config")
+	[ "$count" -gt 0 ] || info "No plugins installed."
+}
+
 update_configs() {
 	step "Updating Apache, cron and logrotate"
 	rewrite_paths_in_file "$APACHE_CONF"
@@ -879,6 +981,7 @@ cmd_migrate() {
 	copy_custom_files
 	copy_data
 	upgrade_database
+	upgrade_plugins
 	update_configs
 	test_poller
 	resume_service
@@ -1070,6 +1173,7 @@ while [ $# -gt 0 ]; do
 					POLLER_WAIT=$2 ;;
 			esac
 			shift ;;
+		--upgrade-plugins) UPGRADE_PLUGINS=1 ;;
 		-y|--yes)  ASSUME_YES=1 ;;
 		-h|--help) usage; exit 0 ;;
 		*) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;

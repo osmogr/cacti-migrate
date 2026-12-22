@@ -96,6 +96,9 @@ sudo ./cacti-migrate.sh rollback
                      skip  = never build it
 --poller-wait SECS  How long to wait for a running poller/spine to finish
                      before giving up (default: 900)
+--upgrade-plugins   Also upgrade installed plugins (thold, monitor, etc.)
+                     to their latest tagged release from Cacti's own GitHub
+                     org. Unrecognized or custom plugins are left as they are.
 -y, --yes           Do not ask for confirmation
 -h, --help          Show help
 ```
@@ -145,21 +148,61 @@ sudo ./cacti-migrate.sh rollback
     paths, etc.), and rebuilds the poller cache. Scans the rest of the
     dump for any remaining old-path references it doesn't know how to fix
     (e.g. inside a plugin's own tables) and warns about them.
-11. **Update configs**: repoints Apache at the new install root (denying
+11. **Upgrade plugins** (only with `--upgrade-plugins`): for every plugin
+    Cacti knows about (`plugin_config`), checks whether
+    `github.com/Cacti/plugin_<directory>` exists; if it does, resolves its
+    newest `vX.Y[.Z]` tag, clones it, swaps it in for the old plugin
+    directory, and runs `cli/plugin_manage.php --disable`/`--upgrade`/
+    `--enable` to finish the DB-side upgrade. See "Plugin upgrades" below.
+12. **Update configs**: repoints Apache at the new install root (denying
     web access to directories like `cache`, `cli`, `docs`, `install`,
     `log`, `resource`, `rra`, `scripts`, `service`, `tests` — notably
     including `install`, the setup wizard, which upstream recommends
     restricting or deleting after installation), and rewrites the cron
     job and logrotate config to the new paths.
-12. **Test poller**: runs one `poller.php --force` cycle as the web user
+13. **Test poller**: runs one `poller.php --force` cycle as the web user
     and confirms a poll was recorded.
-13. **Resume service**: installs the new cron job, lifts the Apache
+14. **Resume service**: installs the new cron job, lifts the Apache
     maintenance block, and does a local HTTP sanity check against
     `index.php`.
 
 The Ubuntu packages are **not removed** by `migrate` — they're held in
 place (`apt-mark hold`) so `rollback` remains possible until you run
 `cleanup`.
+
+## Plugin upgrades (`--upgrade-plugins`)
+
+By default, plugins are only carried over as-is (step 8, "Copy custom
+files") — same code, same version, no compatibility check. Passing
+`--upgrade-plugins` adds a best-effort extra step (step 11) that tries to
+bring each installed plugin up to its latest release too:
+
+1. For each row in Cacti's `plugin_config` table, check whether
+   `https://github.com/Cacti/plugin_<directory>` exists. This is the
+   standard location for plugins distributed by the Cacti project itself
+   (`thold`, `monitor`, `syslog`, `mactrack`, `flowview`, `reportit`, and
+   others). A plugin not hosted there — a custom, private, or forked one —
+   is simply left alone, exactly like today, with a note in the output.
+2. Resolve the newest `vX.Y` / `vX.Y.Z` git tag in that repo and compare it
+   to what's currently installed. Already up to date, or no tags at all?
+   Skip it, no change made.
+3. Otherwise, clone that tag, check its `INFO` file's `compat=` version
+   against the Cacti release being migrated to (warning, not blocking, if
+   the plugin asks for something newer), and swap the new code in for the
+   old plugin directory.
+4. Finish the upgrade the same way Cacti's own docs describe doing it by
+   hand: `cli/plugin_manage.php --plugin=<dir> --disable`, then `--upgrade`
+   (which runs the plugin's own database migration), then `--enable`.
+
+**This step never fails the migration.** Every plugin is handled
+independently, and anything that doesn't go cleanly — the repo isn't
+found, no tag exists, the clone fails, `--upgrade` isn't supported by the
+target release, or re-enabling doesn't stick — produces a warning (printed
+at the end, under "Needs your attention") rather than stopping `migrate`
+or rolling anything back. Worst case for any single plugin, it's left
+either on its old, already-working files, or on the new files but
+disabled, with a note telling you to finish it from
+**Console > Utilities > Plugin Management**.
 
 ## Safety model
 
@@ -203,10 +246,12 @@ place (`apt-mark hold`) so `rollback` remains possible until you run
   installs with many RRDs on slow storage will take longer.
 - **Do not run `apt purge cacti` yourself.** It deletes `/etc/cacti`, the
   cron job, and logs — things `cleanup` specifically preserves.
-- **Plugins are copied as-is** with no compatibility check against the new
-  Cacti version — review the warning `migrate` prints and test them
-  afterward. Their original file permissions and ownership also carry over
-  unchanged; if a plugin directory was ever made group/world-writable under
+- **Plugins are copied as-is by default**, with no compatibility check
+  against the new Cacti version — review the warning `migrate` prints and
+  test them afterward, or pass `--upgrade-plugins` (see above) to have it
+  try upgrading recognized ones for you. Either way, their original file
+  permissions and ownership carry over unchanged from whatever gets copied
+  in first; if a plugin directory was ever made group/world-writable under
   the old install, it stays that way in the new, web-exposed tree — review
   this yourself if you aren't sure of a plugin's history.
 - **Remote data collectors** (pollers with `id > 1`) are not touched by
