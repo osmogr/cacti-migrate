@@ -26,8 +26,10 @@ RRA_DIR=           # empty = plain directory inside INSTALL_DIR
 BACKUP_ROOT=/var/backups/cacti-migration
 TARGET_VERSION=
 TARBALL=
+TARBALL_SHA256=
 SPINE_MODE=auto
 ASSUME_YES=0
+POLLER_WAIT=900     # seconds to wait for a running poller/spine; override with --poller-wait
 
 readonly CACTI_REPO=https://github.com/Cacti/cacti
 readonly SPINE_REPO=https://github.com/Cacti/spine
@@ -35,7 +37,6 @@ readonly SPINE_PREFIX=/usr/local/spine
 readonly WEB_USER=www-data
 readonly WEB_GROUP=www-data
 readonly MIN_PHP=8.1.0
-readonly POLLER_WAIT=900
 
 # Ubuntu package layout
 readonly PKG_BASE=/usr/share/cacti
@@ -102,9 +103,12 @@ Options:
   --backup-root DIR   Where backups go (default: $BACKUP_ROOT)
   --version X.Y.Z     Install this release instead of the newest one
   --tarball FILE      Use a local Cacti release tarball instead of GitHub
+  --tarball-sha256 H  Verify --tarball against this SHA-256 sum before using it
   --spine MODE        auto  = build spine if cacti-spine is installed (default)
                       build = always build it
                       skip  = never build it
+  --poller-wait SECS  How long to wait for a running poller/spine to finish
+                      before giving up (default: $POLLER_WAIT)
   -y, --yes           Do not ask for confirmation
   -h, --help          Show this help
 
@@ -388,6 +392,13 @@ on_exit() {
 resolve_version() {
 	if [ -n "$TARBALL" ]; then
 		[ -r "$TARBALL" ] || die "Cannot read $TARBALL"
+		if [ -n "$TARBALL_SHA256" ]; then
+			local actual
+			actual=$(sha256sum "$TARBALL" | cut -d' ' -f1)
+			[ "$actual" = "${TARBALL_SHA256,,}" ] ||
+				die "$TARBALL does not match --tarball-sha256 (got $actual)."
+			info "Tarball checksum verified."
+		fi
 		mkdir -p "$WORK_DIR/tarball"
 		tar -xzf "$TARBALL" -C "$WORK_DIR/tarball" --no-same-owner
 		local vf
@@ -794,9 +805,11 @@ update_configs() {
 	sed -i '/^# BEGIN cacti-migrate/,/^# END cacti-migrate/d' "$APACHE_CONF"
 	cat >>"$APACHE_CONF" <<EOF
 # BEGIN cacti-migrate
-# The source layout keeps data and command line tools under the web root.
-# None of these need to be reachable from a browser.
-<DirectoryMatch "^$INSTALL_DIR/(cache|cli|contrib|log|rra|scripts|service|tests)(/|\$)">
+# The source layout keeps data, command line tools, and the setup wizard
+# under the web root. None of these need to be reachable from a browser;
+# "install" in particular should stay blocked (or be deleted) per upstream's
+# own security guidance.
+<DirectoryMatch "^$INSTALL_DIR/(cache|cli|contrib|docs|install|log|resource|rra|scripts|service|tests)(/|\$)">
 	Require all denied
 </DirectoryMatch>
 <Directory $INSTALL_DIR>
@@ -1019,10 +1032,16 @@ cmd_cleanup() {
 }
 
 cmd_check() {
+	mkdir -p "$BACKUP_ROOT"
+	chmod 0700 "$BACKUP_ROOT"
+	LOG_FILE=$BACKUP_ROOT/check.log
+	( umask 077; : >"$LOG_FILE" )
+
 	preflight
 	print_warnings
 	say ""
 	say "Preflight passed. Nothing was changed. Run '$0 migrate' to proceed."
+	info "Log: $LOG_FILE"
 }
 
 # --------------------------------------------------------------------------
@@ -1034,7 +1053,7 @@ while [ $# -gt 0 ]; do
 		check|migrate|rollback|cleanup)
 			[ -z "$COMMAND" ] || { usage >&2; exit 2; }
 			COMMAND=$1 ;;
-		--install-dir|--rra-dir|--backup-root|--version|--tarball|--spine)
+		--install-dir|--rra-dir|--backup-root|--version|--tarball|--tarball-sha256|--spine|--poller-wait)
 			[ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
 			case "$1" in
 				--install-dir) INSTALL_DIR=$(realpath -m "$2") ;;
@@ -1042,7 +1061,13 @@ while [ $# -gt 0 ]; do
 				--backup-root) BACKUP_ROOT=$(realpath -m "$2") ;;
 				--version)     TARGET_VERSION=${2#v} ;;
 				--tarball)     TARBALL=$(realpath -m "$2") ;;
+				--tarball-sha256)
+					[[ $2 =~ ^[0-9a-fA-F]{64}$ ]] || { echo "--tarball-sha256 needs a 64-character hex SHA-256 sum" >&2; exit 2; }
+					TARBALL_SHA256=$2 ;;
 				--spine)       SPINE_MODE=$2 ;;
+				--poller-wait)
+					[[ $2 =~ ^[1-9][0-9]*$ ]] || { echo "--poller-wait needs a positive number of seconds" >&2; exit 2; }
+					POLLER_WAIT=$2 ;;
 			esac
 			shift ;;
 		-y|--yes)  ASSUME_YES=1 ;;

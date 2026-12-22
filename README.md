@@ -90,9 +90,12 @@ sudo ./cacti-migrate.sh rollback
 --backup-root DIR   Where backups go (default: /var/backups/cacti-migration)
 --version X.Y.Z     Install this release instead of the newest one
 --tarball FILE      Use a local Cacti release tarball instead of GitHub
+--tarball-sha256 H  Verify --tarball against this SHA-256 sum before using it
 --spine MODE        auto  = build spine if cacti-spine is installed (default)
                      build = always build it
                      skip  = never build it
+--poller-wait SECS  How long to wait for a running poller/spine to finish
+                     before giving up (default: 900)
 -y, --yes           Do not ask for confirmation
 -h, --help          Show help
 ```
@@ -143,9 +146,11 @@ sudo ./cacti-migrate.sh rollback
     dump for any remaining old-path references it doesn't know how to fix
     (e.g. inside a plugin's own tables) and warns about them.
 11. **Update configs**: repoints Apache at the new install root (denying
-    web access to directories like `cache`, `cli`, `log`, `rra`, etc. that
-    shouldn't be browsable), and rewrites the cron job and logrotate
-    config to the new paths.
+    web access to directories like `cache`, `cli`, `docs`, `install`,
+    `log`, `resource`, `rra`, `scripts`, `service`, `tests` — notably
+    including `install`, the setup wizard, which upstream recommends
+    restricting or deleting after installation), and rewrites the cron
+    job and logrotate config to the new paths.
 12. **Test poller**: runs one `poller.php --force` cycle as the web user
     and confirms a poll was recorded.
 13. **Resume service**: installs the new cron job, lifts the Apache
@@ -187,7 +192,8 @@ place (`apt-mark hold`) so `rollback` remains possible until you run
 - A full log of every command's output is written to
   `<backup-dir>/migration.log` (or `.../cleanup` activity, as relevant) —
   referenced throughout the script's own messages when something needs
-  investigation.
+  investigation. `check` logs to `<backup-root>/check.log` (overwritten on
+  each run) since it has no backup directory of its own.
 
 ## Important notes and caveats
 
@@ -199,10 +205,19 @@ place (`apt-mark hold`) so `rollback` remains possible until you run
   cron job, and logs — things `cleanup` specifically preserves.
 - **Plugins are copied as-is** with no compatibility check against the new
   Cacti version — review the warning `migrate` prints and test them
-  afterward.
+  afterward. Their original file permissions and ownership also carry over
+  unchanged; if a plugin directory was ever made group/world-writable under
+  the old install, it stays that way in the new, web-exposed tree — review
+  this yourself if you aren't sure of a plugin's history.
 - **Remote data collectors** (pollers with `id > 1`) are not touched by
   this script and must be upgraded separately; `migrate` only warns that
   they exist.
+- **The "other files reference the old paths" preflight warning has limited
+  reach.** It only greps `/etc/apache2` and the standard cron locations for
+  references to the packaged paths — it won't catch an nginx reverse proxy,
+  an Apache include living outside `/etc/apache2`, or anything similarly
+  non-standard. In an unusual setup, check for lingering references to
+  `/usr/share/cacti` or `/var/lib/cacti` yourself after migrating.
 - **Locally-modified packaged files** (tracked via `dpkg -V cacti`) are not
   carried over — upstream's versions win, and the diffs are listed in
   `locally-modified.txt` so you can re-apply anything you need by hand.
@@ -210,7 +225,18 @@ place (`apt-mark hold`) so `rollback` remains possible until you run
   at the matching version by default (`--spine auto`). `cleanup` refuses to
   purge `cacti-spine` if Cacti is still configured to poll with the old
   `/usr/sbin/spine` binary — build spine from source and repoint Cacti's
-  poller settings first.
+  poller settings first. Building spine runs `./bootstrap`, `./configure`,
+  and `make install` **as root** against a fresh `git clone` of the
+  `Cacti/spine` release tag — the same trust assumption as building any C
+  project from source as root. If that's not acceptable in your
+  environment, pass `--spine skip` and build/install spine through your own
+  trusted process instead.
+- **Fetched source has no integrity check beyond HTTPS/GitHub transport.**
+  The default `git clone` of a release tag isn't checksum- or
+  signature-verified (Cacti doesn't sign its release tags), and a
+  `--tarball` is only verified against a checksum if you pass one with
+  `--tarball-sha256`. Use that flag whenever you have a known-good sum for
+  the tarball you're pointing at.
 - **RRD file handling** depends on how they were stored before migrating:
   if the packaged `rra` directory was itself a symlink to separate storage
   (e.g. `/opt/cacti-rrd`), that storage is reused in place with no copying;
